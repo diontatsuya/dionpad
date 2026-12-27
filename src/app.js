@@ -78,7 +78,7 @@ async function connect() {
 }
 
 async function discover() {
-  $("launchList").innerHTML = "<p class='muted'>Membaca launch terbaru dari factory…</p>";
+  $("launchList").innerHTML = "<div class='skeleton pulse'>Membaca launch terbaru dari factory…</div>";
   const blk = await pub.getBlockNumber();
   const ev = ammoraLaunchFactoryV4Abi.find((x) => x.type === "event" && x.name === "LaunchCreated");
   const logs = await pub.getLogs({ address: FACTORY, event: ev, fromBlock: blk - 10000n, toBlock: blk });
@@ -97,10 +97,13 @@ async function discover() {
   }
   $("launchList").innerHTML = launches.map((x, i) => `
     <button class="card" data-i="${i}">
-      <b>${esc(x.name)} <span class="muted">$${esc(x.symbol)}</span></b>
-      <span class="muted">token ${short(x.token)} · curve ${short(x.curve)}</span>
-      <span class="muted">creator ${short(x.creator)} · config #${x.configId} · blok ${x.block}</span>
-    </button>`).join("") || "<p class='muted'>Belum ada launch di 10.000 blok terakhir.</p>";
+      <span class="card-top">
+        <span class="avatar">${esc((x.symbol || "?").slice(0, 1).toUpperCase())}</span>
+        <span><span class="card-name">${esc(x.name)}</span><br><span class="ticker">$${esc(x.symbol)}</span></span>
+      </span>
+      <span class="card-meta">token <b>${short(x.token)}</b> · curve <b>${short(x.curve)}</b><br>
+      creator <b>${short(x.creator)}</b> · config <b>#${x.configId}</b> · blok ${x.block}</span>
+    </button>`).join("") || "<div class='skeleton'>Belum ada launch di 10.000 blok terakhir.</div>";
   document.querySelectorAll("#launchList .card").forEach((el) => el.onclick = () => selectLaunch(launches[+el.dataset.i]));
   log("Discover: " + logs.length + " launch di 10.000 blok terakhir (blok " + blk + "), menampilkan " + launches.length + " terbaru.");
   if (launches[0]) selectLaunch(launches[0]);
@@ -110,6 +113,7 @@ async function curveClient(curve) { return new AmmoraV4LaunchCurveClient(pub, cu
 
 async function selectLaunch(x) {
   selected = x;
+  document.querySelectorAll("#launchList .card").forEach((el) => el.classList.toggle("selected", launches[+el.dataset.i] === x));
   $("tradeTitle").textContent = "Trade " + x.name + " ($" + x.symbol + ")";
   try {
     const cc = await curveClient(x.curve);
@@ -118,12 +122,15 @@ async function selectLaunch(x) {
     const pct = Math.min(100, prog.progressBps / 100);
     const status = ["Uninitialized", "Active (bonding curve)", "Ready to migrate", "Migrated"][state.status] ?? state.status;
     $("graduation").innerHTML = `
-      <div class="row"><span>Status</span><b>${esc(status)}</b></div>
+      <div class="grad-head">
+        <div><div class="grad-pct">${pct.toFixed(2)}% <small>menuju graduasi</small></div></div>
+        <span class="status-pill">${esc(status)}</span>
+      </div>
+      <div class="bar"><div style="width:${pct}%"></div></div>
       <div class="row"><span>Quote reserve</span><b>${formatUnits(state.quoteReserve, 18)} WETH</b></div>
       <div class="row"><span>Target graduasi</span><b>${formatUnits(state.migrationQuoteThreshold, 18)} WETH</b></div>
       <div class="row"><span>Fee kurva saat ini</span><b>${state.currentFeeBps / 100}%</b></div>
-      <div class="bar"><div style="width:${pct}%"></div></div>
-      <p class="muted">Progress graduasi ${pct.toFixed(2)}%${state.status === 3 ? " · pool " + short(state.canonicalPool) : ""}</p>
+      ${state.status === 3 ? `<p class="muted">Pool: ${short(state.canonicalPool)}</p>` : ""}
       ${state.status === 2 ? '<button id="migrateBtn" class="primary">Preview migrate (graduasi)</button>' : ""}`;
     const mb = $("migrateBtn");
     if (mb) mb.onclick = async () => {
@@ -134,7 +141,7 @@ async function selectLaunch(x) {
     refreshBalances();
   } catch (e) {
     selected.state = null;
-    $("graduation").innerHTML = "<p class='muted'>" + esc(humanErr(e)) + "</p><button id='retryState' class='primary'>Coba baca curve lagi</button>";
+    $("graduation").innerHTML = "<div class='skeleton'>" + esc(humanErr(e)) + "<br><br><button id='retryState' class='primary'>Coba baca curve lagi</button></div>";
     $("retryState").onclick = () => selectLaunch(x);
   }
 }
@@ -274,4 +281,4 @@ $("confirmPlan").onclick = async () => {
 };
 const saved = localStorage.getItem("dionpadConfigId");
 if (saved) $("configId").value = saved;
-discover().catch((e) => { $("launchList").innerHTML = "<p class='muted'>" + esc(humanErr(e)) + "</p>"; });
+discover().catch((e) => { $("launchList").innerHTML = "<div class='skeleton'>" + esc(humanErr(e)) + "</div>"; });
