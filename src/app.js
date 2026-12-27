@@ -22,6 +22,22 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 let account = null, wallet = null, selected = null, launches = [], pendingTx = null;
 
 function log(msg) { const el = $("log"); el.textContent = msg + "\n" + el.textContent; }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function withRetry(fn, tries = 3) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await fn(); } catch (e) { last = e; if (i < tries - 1) await sleep(800 * (i + 1)); }
+  }
+  throw last;
+}
+function humanErr(e) {
+  const m = String(e?.message ?? e ?? "");
+  if (/rate limit|429|too many/i.test(m)) return "RPC GIWA lagi penuh (rate limit). Tunggu beberapa detik lalu coba lagi.";
+  if (/revert|0x48e8f5d8|invalid exact-input/i.test(m)) return "Curve menolak quote ini — biasanya karena reserve WETH masih kosong (belum ada yang buy) atau jumlahnya di luar batas kurva. Coba buy dulu / ubah jumlah.";
+  if (/fetch|network|timeout|timed out|ECONN|socket/i.test(m)) return "Koneksi ke RPC GIWA putus. Cek internet lalu coba lagi.";
+  if (/user rejected|denied/i.test(m)) return "Dibatalkan di wallet.";
+  return "Ada gangguan membaca data chain. Coba lagi sebentar lagi.";
+}
 function showPlan(title, rows, txs) {
   pendingTx = txs;
   $("planTitle").textContent = title;
@@ -66,17 +82,19 @@ async function discover() {
   const blk = await pub.getBlockNumber();
   const ev = ammoraLaunchFactoryV4Abi.find((x) => x.type === "event" && x.name === "LaunchCreated");
   const logs = await pub.getLogs({ address: FACTORY, event: ev, fromBlock: blk - 10000n, toBlock: blk });
-  launches = logs.slice(-24).reverse().map((l) => ({ token: l.args.token, curve: l.args.curve, creator: l.args.creator, configId: l.args.configId, block: l.blockNumber }));
-  await Promise.all(launches.map(async (x) => {
-    try {
-      const [name, symbol, decimals] = await Promise.all([
-        pub.readContract({ address: x.token, abi: erc20Abi, functionName: "name" }),
-        pub.readContract({ address: x.token, abi: erc20Abi, functionName: "symbol" }),
-        pub.readContract({ address: x.token, abi: erc20Abi, functionName: "decimals" }),
-      ]);
-      Object.assign(x, { name, symbol, decimals });
-    } catch { Object.assign(x, { name: "Unknown", symbol: "?", decimals: 9 }); }
-  }));
+  launches = logs.slice(-12).reverse().map((l) => ({ token: l.args.token, curve: l.args.curve, creator: l.args.creator, configId: l.args.configId, block: l.blockNumber }));
+  for (let i = 0; i < launches.length; i += 4) {
+    await Promise.all(launches.slice(i, i + 4).map(async (x) => {
+      try {
+        const [name, symbol, decimals] = await withRetry(() => Promise.all([
+          pub.readContract({ address: x.token, abi: erc20Abi, functionName: "name" }),
+          pub.readContract({ address: x.token, abi: erc20Abi, functionName: "symbol" }),
+          pub.readContract({ address: x.token, abi: erc20Abi, functionName: "decimals" }),
+        ]));
+        Object.assign(x, { name, symbol, decimals });
+      } catch { Object.assign(x, { name: "Unknown", symbol: "?", decimals: 9 }); }
+    }));
+  }
   $("launchList").innerHTML = launches.map((x, i) => `
     <button class="card" data-i="${i}">
       <b>${esc(x.name)} <span class="muted">$${esc(x.symbol)}</span></b>
@@ -95,7 +113,7 @@ async function selectLaunch(x) {
   $("tradeTitle").textContent = "Trade " + x.name + " ($" + x.symbol + ")";
   try {
     const cc = await curveClient(x.curve);
-    const [state, prog] = await Promise.all([cc.getState(), cc.getMigrationProgressAtBlock(await pub.getBlockNumber())]);
+    const [state, prog] = await withRetry(async () => Promise.all([cc.getState(), cc.getMigrationProgressAtBlock(await pub.getBlockNumber())]));
     selected.state = state;
     const pct = Math.min(100, prog.progressBps / 100);
     const status = ["Uninitialized", "Active (bonding curve)", "Ready to migrate", "Migrated"][state.status] ?? state.status;
@@ -114,7 +132,11 @@ async function selectLaunch(x) {
         [{ label: "migrate", ...plan.transaction }]);
     };
     refreshBalances();
-  } catch (e) { $("graduation").innerHTML = "<p class='muted'>Gagal membaca curve: " + esc(e.message) + "</p>"; }
+  } catch (e) {
+    selected.state = null;
+    $("graduation").innerHTML = "<p class='muted'>" + esc(humanErr(e)) + "</p><button id='retryState' class='primary'>Coba baca curve lagi</button>";
+    $("retryState").onclick = () => selectLaunch(x);
+  }
 }
 
 async function refreshBalances() {
@@ -139,10 +161,16 @@ async function quoteTrade() {
   const outDec = baseForQuote ? 18 : selected.decimals;
   const amountIn = parseUnits(amountStr, inDec);
   const cc = await curveClient(selected.curve);
-  const plan = await cc.planSwapExactInput({
+  if (!selected.state) {
+    try { selected.state = await withRetry(() => cc.getState()); }
+    catch (e) { return alert(humanErr(e)); }
+  }
+  if (baseForQuote && selected.state.quoteReserve === 0n)
+    return alert("Belum bisa sell: reserve WETH curve ini masih kosong (belum ada yang buy). Buy dulu supaya ada likuiditas.");
+  const plan = await withRetry(() => cc.planSwapExactInput({
     includedAmountIn: amountIn, baseForQuote, allowPartialFill: false,
     slippageBps: 100, recipient: account, deadline: BigInt(Math.floor(Date.now() / 1000) + 1200),
-  });
+  }));
   const fill = classifyAmmoraV4ExactInputFill(plan.quote, baseForQuote);
   if (fill.kind === "terminal-dust") return alert("Quote terminal-dust (output nol). Kurangi jumlah / berhenti.");
   const req = plan.approvalRequirement;
@@ -154,7 +182,7 @@ async function quoteTrade() {
     ["Kamu kirim", amountStr + (baseForQuote ? " $" + selected.symbol : " WETH")],
     ["Estimasi terima", formatUnits(plan.quote.amountOut, outDec) + (baseForQuote ? " WETH" : " $" + selected.symbol)],
     ["Minimum terima (slippage 1%)", formatUnits(plan.quote.minimumAmountOut, outDec)],
-    ["Fee kurva", formatUnits(plan.quote.fee, baseForQuote ? 18 : 18) + " (raw " + plan.quote.fee + ") · " + (selected.state.currentFeeBps / 100) + "%"],
+    ["Fee kurva", formatUnits(plan.quote.fee, 18) + " WETH" + (selected.state?.currentFeeBps != null ? " · " + (selected.state.currentFeeBps / 100) + "%" : "")],
     ["Sisa tak terpakai", plan.quote.amountLeft.toString() + " raw"],
     ["Approval dibutuhkan", allowance < req.amount ? "Ya: " + formatUnits(req.amount, inDec) + " ke curve " + short(req.spender) : "Tidak (allowance cukup)"],
     ["Tx ke", plan.transaction.to],
@@ -228,12 +256,12 @@ async function previewWrap() {
     [{ label: "wrap WETH", to: selected.state.quoteToken, data: "0xd0e30db0", value: parseUnits(amt, 18), after: refreshBalances }]);
 }
 
-$("connectBtn").onclick = () => connect().catch((e) => alert(e.message));
-$("refreshBtn").onclick = () => discover().catch((e) => log("Discover gagal: " + e.message));
-$("quoteBtn").onclick = () => quoteTrade().catch((e) => alert("Quote gagal: " + e.message));
-$("configBtn").onclick = () => previewConfig().catch((e) => alert("Preview config gagal: " + e.message));
-$("createBtn").onclick = () => previewCreate().catch((e) => alert("Preview create gagal: " + e.message));
-$("wrapBtn").onclick = () => previewWrap().catch((e) => alert(e.message));
+$("connectBtn").onclick = () => connect().catch((e) => alert(humanErr(e)));
+$("refreshBtn").onclick = () => discover().catch((e) => log(humanErr(e)));
+$("quoteBtn").onclick = () => quoteTrade().catch((e) => alert(humanErr(e)));
+$("configBtn").onclick = () => previewConfig().catch((e) => alert(humanErr(e)));
+$("createBtn").onclick = () => previewCreate().catch((e) => alert(humanErr(e)));
+$("wrapBtn").onclick = () => previewWrap().catch((e) => alert(humanErr(e)));
 $("cancelPlan").onclick = () => { pendingTx = null; $("plan").classList.add("hidden"); };
 $("confirmPlan").onclick = async () => {
   if (!pendingTx) return;
@@ -242,8 +270,8 @@ $("confirmPlan").onclick = async () => {
     const results = await sendTxs(txs);
     for (let i = 0; i < txs.length; i++) if (txs[i].after) await txs[i].after(results[i].receipt);
     refreshBalances();
-  } catch (e) { log("Gagal: " + e.message); alert("Gagal: " + e.message); }
+  } catch (e) { log(humanErr(e)); alert(humanErr(e)); }
 };
 const saved = localStorage.getItem("dionpadConfigId");
 if (saved) $("configId").value = saved;
-discover().catch((e) => { $("launchList").innerHTML = "<p class='muted'>Discover gagal: " + esc(e.message) + "</p>"; });
+discover().catch((e) => { $("launchList").innerHTML = "<p class='muted'>" + esc(humanErr(e)) + "</p>"; });
